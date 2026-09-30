@@ -95,3 +95,30 @@ fn copy_history_is_noop_for_same_path() {
     assert!(!tracker.copy_history(&path, &path).expect("copy history"));
     assert_eq!(tracker.access_count(&path).unwrap(), 1);
 }
+
+// Windows keys existing files by canonical path; a renamed-away source must
+// still resolve to that key however the watcher spells it.
+#[cfg(windows)]
+#[test]
+fn copy_history_finds_a_deleted_source_by_any_spelling() {
+    let (tracker, _dir) = tracker();
+    let files = TempDir::new().expect("mktemp files");
+    std::fs::create_dir(files.path().join("src")).unwrap();
+    let old = files.path().join("src\\old.rs");
+    std::fs::write(&old, "fn old() {}").unwrap();
+    for _ in 0..3 {
+        tracker.track_access(&old).expect("track access");
+    }
+    let before = score(&tracker, &old);
+
+    let new = files.path().join("src\\new.rs");
+    std::fs::rename(&old, &new).unwrap();
+    let old_spelled_by_watcher = files.path().join("src/old.rs");
+
+    assert!(
+        tracker
+            .copy_history(&old_spelled_by_watcher, &new)
+            .expect("copy history")
+    );
+    assert_eq!(score(&tracker, &new), before);
+}
