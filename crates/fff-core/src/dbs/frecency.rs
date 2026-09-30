@@ -227,13 +227,11 @@ impl FrecencyTracker {
     fn path_to_hash_bytes(path: &Path) -> Result<[u8; 32]> {
         // On Windows, resolve to the canonical form (short-name/case/symlink)
         // so the same file always hashes to one key regardless of how the
-        // caller spelled it. Falls back to the raw path when the file no
-        // longer exists (e.g. watcher delete events), so the op is never
-        // dropped. No-op on other platforms.
+        // caller spelled it. No-op on other platforms.
         #[cfg(windows)]
-        let canonical: Option<std::path::PathBuf> = crate::path_utils::canonicalize(path).ok();
+        let canonical = windows_key_path(path);
         #[cfg(windows)]
-        let path: &Path = canonical.as_deref().unwrap_or(path);
+        let path: &Path = &canonical;
 
         let Some(key) = path.to_str() else {
             return Err(Error::InvalidPath(path.to_path_buf()));
@@ -459,6 +457,27 @@ impl FrecencyTracker {
         }
 
         0
+    }
+}
+
+// A deleted file (watcher remove/rename) can't be canonicalized; resolve its
+// parent instead so it still hashes to the key it had while it existed.
+#[cfg(windows)]
+fn windows_key_path(path: &Path) -> std::path::PathBuf {
+    if let Ok(canonical) = crate::path_utils::canonicalize(path) {
+        return canonical;
+    }
+    let Some(native) = path
+        .to_str()
+        .map(|s| std::path::PathBuf::from(s.replace('/', "\\")))
+    else {
+        return path.to_path_buf();
+    };
+    match (native.parent(), native.file_name()) {
+        (Some(parent), Some(name)) => crate::path_utils::canonicalize(parent)
+            .map(|parent| parent.join(name))
+            .unwrap_or(native),
+        _ => native,
     }
 }
 
