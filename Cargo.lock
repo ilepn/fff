@@ -803,6 +803,7 @@ name = "fff-mcp"
 version = "0.11.0"
 dependencies = [
  "clap",
+ "dirs",
  "fff-query-parser",
  "fff-search",
  "git2",

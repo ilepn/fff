@@ -1184,7 +1184,11 @@ pub(crate) fn build_bigram_index(
     base_path: &std::path::Path,
     arena: crate::simd_path::ArenaPtr,
     pool: &rayon::ThreadPool,
-) -> BigramFilter {
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<BigramFilter> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     let builder = BigramIndexBuilder::new(files.len());
     let skip_builder = BigramIndexBuilder::new(files.len());
 
@@ -1204,6 +1208,9 @@ pub(crate) fn build_bigram_index(
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {
                 let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 CHUNK_BUF.with_borrow_mut(|buffers| {
                     let [consec, skip] = buffers;
                     let chunk_words = BIGRAM_CHUNK_FILES / 64;
@@ -1219,6 +1226,9 @@ pub(crate) fn build_bigram_index(
                     };
                     let mut populated = 0;
                     for (offset, file) in chunk.iter().enumerate() {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
                         if file.is_binary() || file.size == 0 {
                             continue;
                         }
@@ -1274,11 +1284,17 @@ pub(crate) fn build_bigram_index(
         unsafe { libc::close(base_fd) };
     }
 
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     let mut index = builder.compress_in_pool(None, pool);
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     let skip_index = skip_builder.compress_in_pool(Some(SKIP_INDEX_MIN_DENSITY_PCT), pool);
     index.set_skip_index(skip_index);
 
-    index
+    Some(index)
 }
 
 #[tracing::instrument(skip_all, name = "Sniffing Large Files Binary", level = tracing::Level::DEBUG)]
@@ -1848,7 +1864,9 @@ mod tests {
             base,
             store.as_arena_ptr(),
             &crate::parallelism::BACKGROUND_THREAD_POOL,
-        );
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("an uncancelled build returns an index");
         let reference = BigramIndexBuilder::new(files.len());
         let reference_skip = BigramIndexBuilder::new(files.len());
         for (file_idx, name) in names.iter().enumerate() {

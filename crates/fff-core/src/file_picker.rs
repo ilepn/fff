@@ -1194,6 +1194,7 @@ impl FilePicker {
     /// // picker.get_files() is now populated
     /// ```
     pub fn collect_files(&mut self) -> Result<(), Error> {
+        *self.signals.scan_error.lock() = None;
         self.signals.scanning.store(true, Ordering::Relaxed);
         self.scanned_files_count.store(0, Ordering::Relaxed);
 
@@ -1207,7 +1208,7 @@ impl FilePicker {
             .map(|git| git.backend.spawn_initial_status(git.clone()));
 
         let empty_frecency = SharedFrecency::default();
-        let sync = FileSync::walk_filesystem(
+        let sync = match FileSync::walk_filesystem(
             &self.base_path,
             git,
             &self.scanned_files_count,
@@ -1215,7 +1216,15 @@ impl FilePicker {
             self.mode,
             self.follow_symlinks,
             &self.ignore_options,
-        )?;
+            &self.signals.cancelled,
+        ) {
+            Ok(sync) => sync,
+            Err(error) => {
+                *self.signals.scan_error.lock() = Some(error.to_string());
+                self.signals.scanning.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
 
         self.sync_data = sync;
 
@@ -1624,7 +1633,17 @@ impl FilePicker {
         })
     }
 
-    // Returns an ongoing or finisshed scan progress
+    /// Most recent background scan failure, cleared when a new scan starts.
+    pub fn scan_error(&self) -> Option<String> {
+        self.signals.scan_error.lock().clone()
+    }
+
+    /// Most recent filesystem watcher failure, if any.
+    pub fn watcher_error(&self) -> Option<String> {
+        self.signals.watcher_error.lock().clone()
+    }
+
+    // Returns an ongoing or finished scan progress.
     pub fn get_scan_progress(&self) -> ScanProgress {
         let scanned_count = self.scanned_files_count.load(Ordering::Relaxed);
         let is_scanning = self.signals.scanning.load(Ordering::Relaxed);
@@ -2283,6 +2302,7 @@ impl FileSync {
         mode: FFFMode,
         follow_symlinks: bool,
         ignore_options: &FilePickerIgnoreOptions,
+        cancelled: &AtomicBool,
     ) -> Result<FileSync, Error> {
         let scan_start = std::time::Instant::now();
         info!("SCAN: Starting filesystem walk and git status (async)");
@@ -2310,6 +2330,7 @@ impl FileSync {
             synced_files_count,
             ignore_options,
             None,
+            cancelled,
         )?;
         let ignore_rules = ignore_rules.map(Arc::new);
 

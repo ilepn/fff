@@ -106,6 +106,12 @@ impl BackgroundWatcher {
         let owner_options = options.clone();
         let owner_git_workdir = git.clone();
         let owner_git_worker = Arc::clone(&scm_status_worker);
+        #[cfg(target_os = "linux")]
+        let owner_signals = shared_picker
+            .read()?
+            .as_ref()
+            .ok_or(Error::FilePickerMissing)?
+            .scan_signals();
 
         let debouncer = Self::create_debouncer(
             base_path,
@@ -144,7 +150,11 @@ impl BackgroundWatcher {
 
                     // Register the watch BEFORE walking so files created mid-walk still handled
                     #[cfg(target_os = "linux")]
-                    if !watch_dirs_nonrecursive(&owner_debouncer, std::iter::once(dir.as_path())) {
+                    if !watch_dirs_nonrecursive(
+                        &owner_debouncer,
+                        std::iter::once(dir.as_path()),
+                        &owner_signals,
+                    ) {
                         break;
                     }
 
@@ -166,6 +176,7 @@ impl BackgroundWatcher {
                         if !watch_dirs_nonrecursive(
                             &owner_debouncer,
                             subdirs.iter().map(|p| p.as_path()),
+                            &owner_signals,
                         ) {
                             break;
                         }
@@ -236,6 +247,12 @@ impl BackgroundWatcher {
                         }
                     }
                     Err(errors) => {
+                        if let Some(picker) = file_picker.upgrade()
+                            && let Ok(guard) = picker.read()
+                            && let Some(picker) = guard.as_ref()
+                        {
+                            *picker.signals.watcher_error.lock() = Some(format!("{errors:?}"));
+                        }
                         error!("File watcher errors: {:?}", errors);
                     }
                 }
@@ -261,6 +278,10 @@ impl BackgroundWatcher {
 
             let mut watched = 0usize;
             let mut consecutive_failures = 0usize;
+            let watch_signals = shared_picker_for_watching
+                .read()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|picker| picker.scan_signals()));
 
             let mut directories = Vec::new();
             if let Some(guard) = shared_picker_for_watching.read().ok()
@@ -296,6 +317,17 @@ impl BackgroundWatcher {
                             watched += applied;
                             if applied > 0 {
                                 consecutive_failures = 0;
+                            }
+                            if let Some(signals) = &watch_signals {
+                                *signals.watcher_error.lock() = Some(format!(
+                                    "{}: {}",
+                                    error
+                                        .origin
+                                        .as_ref()
+                                        .map(|op| op.as_path().display().to_string())
+                                        .unwrap_or_default(),
+                                    error.source
+                                ));
                             }
                             consecutive_failures += 1;
                             if consecutive_failures <= 4 {
@@ -863,10 +895,10 @@ fn index_new_directory(
     scm_status_worker: &Arc<dyn ScmStatusWorker>,
 ) -> Vec<PathBuf> {
     let repo = git_workdir.as_ref().and_then(|p| p.open().ok());
-    let Some(walker_rules) = shared_picker
+    let Some((walker_rules, signals)) = shared_picker
         .read()
         .ok()
-        .and_then(|g| g.as_ref().map(|p| p.ignore_rules()))
+        .and_then(|g| g.as_ref().map(|p| (p.ignore_rules(), p.scan_signals())))
     else {
         return Vec::new();
     };
@@ -887,9 +919,14 @@ fn index_new_directory(
         &Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         ignore_options,
         scope,
+        &signals.cancelled,
     ) {
         Ok(walk) => walk,
         Err(e) => {
+            if !signals.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                *signals.watcher_error.lock() =
+                    Some(format!("Failed to index {}: {e}", dir.display()));
+            }
             warn!(?e, dir = %dir.display(), "Failed to walk new directory");
             return Vec::new();
         }
@@ -993,6 +1030,7 @@ fn index_new_directory(
 fn watch_dirs_nonrecursive<'a>(
     debouncer: &Mutex<Option<Debouncer>>,
     dirs: impl Iterator<Item = &'a Path>,
+    signals: &crate::scan::ScanSignals,
 ) -> bool {
     let mut guard = debouncer.lock();
     let Some(debouncer) = guard.as_mut() else {
@@ -1001,6 +1039,7 @@ fn watch_dirs_nonrecursive<'a>(
 
     for dir in dirs {
         if let Err(e) = debouncer.watch(dir, RecursiveMode::NonRecursive) {
+            *signals.watcher_error.lock() = Some(format!("{}: {e}", dir.display()));
             warn!(
                 ?e,
                 dir = %dir.display(),
