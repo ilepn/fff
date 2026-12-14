@@ -107,6 +107,46 @@ On Codex versions that support `omit_tools_from`, add `omit_tools_from = ["defer
 
 Once the server is connected, ask the agent to "use fff". The MCP tools are `grep`, `find_files`, and `multi_grep`.
 
+### Start without indexing a workspace
+
+Use `fff-mcp --lazy` when your client starts outside a project, such as in your
+home directory. The MCP tools connect immediately without scanning files or
+starting a watcher. Each `find_files`, `grep`, or `multi_grep` call must include
+an absolute directory in `path`:
+
+```json
+{"path":"/work/project/src","query":"ActorAuth"}
+```
+
+The first call initializes that exact directory; it is not expanded to its parent
+Git repository. Later calls reuse its index and watcher. Selecting another
+directory replaces the retained index and invalidates its cursors; searches
+already in progress finish against their original directory. Use the directory
+printed in each response to resolve relative filenames.
+
+Git status queries are scoped to the selected directory as well. Failed scans
+return an error; a subsequent search without a cursor rebuilds the index. Responses
+report watcher startup or failure, since results may be stale without a working watcher.
+Abandoned scans and content indexing stop between entries once their last search finishes.
+
+Lazy mode rejects home, its ancestors, and filesystem roots, including aliases
+that resolve to those directories. It cannot be combined with a startup `PATH`,
+`--enable-home-scan`, or `--enable-root-scan`. Symlink following remains off unless
+explicitly enabled. `--no-warmup` also defers content indexing, so filename lookup
+does not eagerly read every file's contents; grep still reads matching candidates.
+
+For Codex, register the binary with `--lazy` in its argument list. For Claude Code,
+use a user-scoped stdio registration:
+
+```bash
+claude mcp add --scope user fff -- /absolute/path/to/fff-mcp --lazy
+```
+
+Without `--lazy`, the existing startup behavior and searches without `path` are
+unchanged, including the first-page fallback for expired cursors. Supplying `path`
+explicitly selects that directory; the next request without `path` returns to the
+startup directory. Lazy mode rejects expired cursors before creating another index.
+
 ### Recommended agent prompt
 
 Drop this into your project's `CLAUDE.md` or equivalent:

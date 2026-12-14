@@ -76,6 +76,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn cancelled_walk_does_not_publish_a_partial_index() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file.txt"), "fixture").unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            walk_collect_files(
+                dir.path(),
+                None,
+                false,
+                1,
+                &counter,
+                &Default::default(),
+                None,
+                &cancelled
+            )
+            .is_err()
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
     // Backend-agnostic parity check: both the zlob and ripgrep walkers must
     // respect .gitignore, skip hidden files in a git repo, and surface the
     // expected file set with a correct synced count.
@@ -101,6 +123,7 @@ mod tests {
             &counter,
             &Default::default(),
             None,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
 
@@ -139,6 +162,7 @@ mod tests {
                 &counter,
                 &Default::default(),
                 None,
+                &std::sync::atomic::AtomicBool::new(false),
             )
             .unwrap();
             let mut files: Vec<_> = out
@@ -177,6 +201,7 @@ mod tests {
             &counter,
             &Default::default(),
             None,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         let mut paths: Vec<_> = out.pairs.into_iter().map(|(_, path)| path).collect();
@@ -197,8 +222,17 @@ mod tests {
         fs::write(root.join("index.js"), "x").unwrap();
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let out =
-            walk_collect_files(root, None, false, 1, &counter, &Default::default(), None).unwrap();
+        let out = walk_collect_files(
+            root,
+            None,
+            false,
+            1,
+            &counter,
+            &Default::default(),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let names: Vec<String> = out.pairs.into_iter().map(|(_, rel)| rel).collect();
 
         assert!(names.iter().any(|n| n.ends_with("index.js")));
@@ -223,8 +257,17 @@ mod tests {
         std::os::unix::fs::symlink("../dotfiles/missing", root.join("broken")).unwrap();
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let out =
-            walk_collect_files(&root, None, true, 1, &counter, &Default::default(), None).unwrap();
+        let out = walk_collect_files(
+            &root,
+            None,
+            true,
+            1,
+            &counter,
+            &Default::default(),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let mut names: Vec<String> = out.pairs.iter().map(|(_, rel)| rel.clone()).collect();
         names.sort();
 
@@ -235,8 +278,17 @@ mod tests {
         assert_eq!(item.size, 10);
         assert_eq!(&rel[item.filename_offset_in_relative_path()..], "sesh.toml");
 
-        let out =
-            walk_collect_files(&root, None, false, 1, &counter, &Default::default(), None).unwrap();
+        let out = walk_collect_files(
+            &root,
+            None,
+            false,
+            1,
+            &counter,
+            &Default::default(),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let names: Vec<String> = out.pairs.into_iter().map(|(_, rel)| rel).collect();
         assert_eq!(names, ["projects.toml"]);
     }
@@ -261,6 +313,7 @@ mod tests {
             &counter,
             &Default::default(),
             None,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
 
@@ -320,6 +373,7 @@ mod tests {
                 &counter,
                 &Default::default(),
                 None,
+                &std::sync::atomic::AtomicBool::new(false),
             )
             .unwrap();
             let names: Vec<String> = out.pairs.iter().map(|(_, rel)| rel.clone()).collect();
@@ -380,6 +434,7 @@ mod tests {
             &counter,
             &Default::default(),
             None,
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         let names: Vec<String> = out.pairs.iter().map(|(_, rel)| rel.clone()).collect();

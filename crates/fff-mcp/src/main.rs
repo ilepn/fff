@@ -2,8 +2,10 @@ mod cursor;
 mod file_search;
 mod handshake;
 mod healthcheck;
+mod index;
 mod output;
 mod parent;
+mod router;
 mod scope;
 mod server;
 mod update_check;
@@ -12,15 +14,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
-use fff::file_picker::FilePicker;
 use fff::frecency::FrecencyTracker;
-use fff::{FFFMode, SharedFilePicker, SharedFrecency};
+use fff::{FFFMode, SharedFrecency};
 use git2::Repository;
 use handshake::ProbeTolerantTransport;
+use index::{IndexManager, canonical_directory};
 use mimalloc::MiMalloc;
 use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
-use server::FffServer;
+use router::IndexRouter;
+use std::sync::Arc;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -47,6 +50,10 @@ pub(crate) struct Args {
     /// Base directory to index. Defaults to the current working directory.
     #[arg(value_name = "PATH")]
     base_path: Option<String>,
+
+    /// Start without indexing. Each search must provide an explicit absolute directory in path.
+    #[arg(long, conflicts_with_all = ["base_path", "enable_home_scan", "enable_root_scan", "healthcheck"])]
+    lazy: bool,
 
     /// Path to the frecency database.
     #[arg(long = "frecency-db")]
@@ -239,34 +246,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    let base_path = args.base_path.unwrap_or_else(|| {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    });
+    let default_path = if args.lazy {
+        None
+    } else {
+        let base_path = args.base_path.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
 
-    let base_path = match Repository::discover(&base_path) {
-        Ok(repo) => {
-            if let Some(workdir) = repo.workdir() {
-                let git_root = workdir.to_string_lossy().to_string();
-                tracing::info!("Discovered git root: {}", git_root);
-                git_root
-            } else {
-                tracing::info!("Git repository is bare, using base path: {}", base_path);
+        let base_path = match Repository::discover(&base_path) {
+            Ok(repo) => {
+                if let Some(workdir) = repo.workdir() {
+                    let git_root = workdir.to_string_lossy().to_string();
+                    tracing::info!("Discovered git root: {}", git_root);
+                    git_root
+                } else {
+                    tracing::info!("Git repository is bare, using base path: {}", base_path);
+                    base_path
+                }
+            }
+            Err(_) => {
+                tracing::info!(
+                    "No git repository found, indexing from base path: {}",
+                    base_path
+                );
                 base_path
             }
-        }
-        Err(_) => {
-            tracing::info!(
-                "No git repository found, indexing from base path: {}",
-                base_path
-            );
-            base_path
-        }
+        };
+
+        Some(canonical_directory(Path::new(&base_path))?)
     };
 
-    let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::default();
     if let Some(frecency_db_path) = args.frecency_db_path {
         match FrecencyTracker::open(&frecency_db_path) {
@@ -292,12 +304,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     fff::set_full_parallel_indexing(args.full_parallel_indexing);
 
-    // Initialize file picker (spawns background scan + watcher)
-    FilePicker::new_with_shared_state(
-        shared_picker.clone(),
-        shared_frecency,
+    let indexes = Arc::new(IndexManager::new(
+        default_path,
         fff::FilePickerOptions {
-            base_path,
+            base_path: String::new(),
             enable_mmap_cache: !args.no_warmup,
             enable_content_indexing,
             watch: !args.no_watch,
@@ -310,36 +320,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             enable_fs_root_scanning: args.enable_root_scan,
             git_recency: Default::default(),
         },
-    )
-    .map_err(|e| format!("Failed to init file picker: {}", e))?;
+        shared_frecency,
+    )?);
 
     if !args.no_update_check {
         update_check::spawn_update_check();
     }
 
     // Create and start the MCP server
-    let server = FffServer::new(shared_picker.clone());
+    let server = IndexRouter::new(Arc::clone(&indexes));
     let last_activity = server.last_activity();
     let idle_timeout_secs = args.idle_timeout_secs;
-
-    // Wait for initial scan in background — don't block server startup
-    let picker_clone_for_scan = shared_picker.clone();
-    tokio::task::spawn_blocking(move || {
-        let start = std::time::Instant::now();
-        loop {
-            let is_scanning = picker_clone_for_scan
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().map(|p| p.is_scan_active()))
-                .unwrap_or(true);
-
-            if !is_scanning {
-                tracing::info!("Initial scan completed in {:?}", start.elapsed());
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    });
 
     const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let stdio = AsyncRwTransport::new_server(tokio::io::stdin(), tokio::io::stdout());
@@ -408,24 +399,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let picker_for_shutdown = shared_picker.clone();
+    let indexes_for_shutdown = Arc::clone(&indexes);
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
-        if let Ok(mut guard) = picker_for_shutdown.write()
-            && let Some(ref mut picker) = *guard
-        {
-            picker.stop_background_monitor();
-        }
+        indexes_for_shutdown.shutdown();
         std::process::exit(0);
     });
 
     service.waiting().await?;
 
-    if let Ok(mut guard) = shared_picker.write()
-        && let Some(ref mut picker) = *guard
-    {
-        picker.stop_background_monitor();
-    }
+    indexes.shutdown();
 
     Ok(())
 }

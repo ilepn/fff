@@ -7,7 +7,7 @@ use ignore::WalkBuilder;
 use std::path::Path;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[tracing::instrument(skip_all, name = "ripgrep walker", level = "info")]
@@ -19,6 +19,7 @@ pub(crate) fn walk_collect_files(
     synced_files_count: &Arc<AtomicUsize>,
     _ignore_options: &FilePickerIgnoreOptions,
     _scope: Option<&Path>,
+    cancelled: &AtomicBool,
 ) -> crate::Result<WalkOutput> {
     let mut walk_builder = WalkBuilder::new(base_path);
     walk_builder
@@ -43,14 +44,25 @@ pub(crate) fn walk_collect_files(
     // dir, so this keeps one mutex acquisition per entry.
     let collected =
         parking_lot::Mutex::new((Vec::<(FileItem, String)>::new(), Vec::<String>::new()));
+    let failure = parking_lot::Mutex::new(None);
     walker.run(|| {
         let collected = &collected;
         let counter = Arc::clone(synced_files_count);
         let base_path = base_path.to_path_buf();
+        let failure = &failure;
 
         Box::new(move |result| {
-            let Ok(entry) = result else {
-                return ignore::WalkState::Continue;
+            if cancelled.load(Ordering::Acquire) {
+                return ignore::WalkState::Quit;
+            }
+            let entry = match result {
+                Ok(entry) => entry,
+                // Only an unreadable root fails the scan; broken or denied entries are skipped.
+                Err(error) if error.depth() == Some(0) => {
+                    *failure.lock() = Some(error.to_string());
+                    return ignore::WalkState::Quit;
+                }
+                Err(_) => return ignore::WalkState::Continue,
             };
 
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -83,6 +95,12 @@ pub(crate) fn walk_collect_files(
         })
     });
 
+    if cancelled.load(Ordering::Acquire) {
+        return Err(crate::Error::WalkFailed("scan cancelled".into()));
+    }
+    if let Some(error) = failure.into_inner() {
+        return Err(crate::Error::WalkFailed(error));
+    }
     let (pairs, dirs) = collected.into_inner();
     Ok(WalkOutput {
         pairs,

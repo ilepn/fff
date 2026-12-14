@@ -1,7 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_CURSORS: usize = 20;
+
+// Process-wide so a cursor from one lazy directory index is unknown in the next.
+static NEXT_CURSOR: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GrepCursor {
@@ -124,7 +128,6 @@ impl GrepStage {
 
 /// Stores cursor state for paginated grep results.
 pub struct CursorStore {
-    counter: u64,
     /// Map from cursor ID string → file offset for next page.
     cursors: HashMap<String, GrepCursor>,
     /// Insertion order for LRU eviction.
@@ -134,7 +137,6 @@ pub struct CursorStore {
 impl CursorStore {
     pub fn new() -> Self {
         Self {
-            counter: 0,
             cursors: HashMap::new(),
             insertion_order: VecDeque::new(),
         }
@@ -149,8 +151,7 @@ impl CursorStore {
     }
 
     pub(crate) fn store_grep(&mut self, cursor: GrepCursor) -> String {
-        self.counter = self.counter.wrapping_add(1);
-        let id = self.counter.to_string();
+        let id = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed).to_string();
 
         self.cursors.insert(id.clone(), cursor);
         self.insertion_order.push_back(id.clone());

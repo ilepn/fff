@@ -16,6 +16,8 @@ use crate::watch::{BackgroundWatcher, WatcherOptions};
 
 #[derive(Clone, Default)]
 pub(crate) struct ScanSignals {
+    pub(crate) scan_error: Arc<parking_lot::Mutex<Option<String>>>,
+    pub(crate) watcher_error: Arc<parking_lot::Mutex<Option<String>>>,
     /// Set to `true` while any scan phase is running
     pub(crate) scanning: Arc<AtomicBool>,
     /// Set to `true` once the filesystem watcher has been installed
@@ -35,6 +37,30 @@ impl ScanSignals {
     fn owns(&self, picker: &FilePicker) -> bool {
         Arc::ptr_eq(&self.scanning, &picker.signals.scanning)
             && !self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn finish_watcher_install(
+        &self,
+        shared_picker: &SharedFilePicker,
+        base_path: &std::path::Path,
+        result: Result<BackgroundWatcher, Error>,
+    ) {
+        match result {
+            Ok(watcher) => {
+                if let Ok(mut guard) = shared_picker.write()
+                    && let Some(picker) = guard.as_mut()
+                    && picker.base_path() == base_path
+                    && self.owns(picker)
+                {
+                    picker.background_watcher = Some(watcher);
+                    self.watcher_ready.store(true, Ordering::Release);
+                }
+            }
+            Err(e) => {
+                *self.watcher_error.lock() = Some(e.to_string());
+                error!(?e, "failed to initialize background watcher");
+            }
+        }
     }
 }
 
@@ -131,6 +157,7 @@ impl ScanJob {
         if snapshot.is_some() {
             picker.record_restore_changes();
         }
+        *signals.scan_error.lock() = None;
         signals.scanning.store(true, Ordering::Release);
 
         Some(Self {
@@ -230,9 +257,11 @@ impl ScanJob {
                 mode,
                 config.follow_symlinks,
                 &config.ignore_options,
+                &signals.cancelled,
             ) {
                 Ok(sync) => sync,
                 Err(e) => {
+                    *signals.scan_error.lock() = Some(e.to_string());
                     error!(?e, "scan walk failed");
                     return;
                 }
@@ -261,6 +290,7 @@ impl ScanJob {
                 picker.set_cache_budget(ContentCacheBudget::new_for_repo(live_count));
             }
         } else {
+            *signals.scan_error.lock() = Some("failed to install scan results into picker".into());
             error!("failed to install scan results into picker");
             return;
         }
@@ -319,7 +349,7 @@ impl ScanJob {
             let shared_frecency: &SharedFrecency = &shared_frecency;
             let base_path: &std::path::Path = &base_path;
 
-            match BackgroundWatcher::new(
+            let watcher = BackgroundWatcher::new(
                 base_path.to_path_buf(),
                 git,
                 shared_picker.clone(),
@@ -333,19 +363,8 @@ impl ScanJob {
                 },
                 scm_status_worker,
                 tracing::Span::current(),
-            ) {
-                Ok(watcher) => {
-                    if let Ok(mut guard) = shared_picker.write()
-                        && let Some(picker) = guard.as_mut()
-                        && picker.base_path() == base_path
-                        && signals.owns(picker)
-                    {
-                        picker.background_watcher = Some(watcher);
-                        signals.watcher_ready.store(true, Ordering::Release);
-                    }
-                }
-                Err(e) => error!(?e, "failed to initialize background watcher"),
-            };
+            );
+            signals.finish_watcher_install(shared_picker, base_path, watcher);
         }
 
         // Drain and reserve under the same lock so pending work stays with its picker.
@@ -392,13 +411,16 @@ impl ScanJob {
             let indexable_count = unsafe_snapshot.indexable_count.min(files.len());
             let (indexable_files, non_indexable_files) = files.split_at(indexable_count);
             let pool = indexing_pool();
-            let index = build_bigram_index(
+            let Some(index) = build_bigram_index(
                 indexable_files,
                 &unsafe_snapshot.base_path,
                 arena,
                 pool,
                 config.follow_symlinks,
-            );
+                &signals.cancelled,
+            ) else {
+                return;
+            };
 
             // A root change may have replaced the picker while this index was building.
             if let Ok(mut guard) = shared_picker.write()
@@ -448,6 +470,7 @@ pub(crate) struct ScanningGuard(Arc<AtomicBool>);
 
 impl ScanningGuard {
     pub(crate) fn new(signals: &ScanSignals) -> Self {
+        *signals.scan_error.lock() = None;
         signals.scanning.store(true, Ordering::Release);
         Self(Arc::clone(&signals.scanning))
     }
@@ -812,5 +835,40 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(picker.grep(&query, &options).matches.len(), 1);
+    }
+
+    #[test]
+    fn missing_watch_root_reports_failure_without_claiming_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let picker = FilePicker::new(FilePickerOptions {
+            base_path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let signals = picker.scan_signals();
+        let worker = Arc::clone(&picker.scm_status_worker);
+        let shared = SharedFilePicker::default();
+        *shared.write().unwrap() = Some(picker);
+        std::fs::remove_dir(&root).unwrap();
+        let watcher = BackgroundWatcher::new(
+            root.clone(),
+            None,
+            shared.clone(),
+            SharedFrecency::default(),
+            WatcherOptions {
+                mode: FFFMode::Ai,
+                ..Default::default()
+            },
+            worker,
+            tracing::Span::none(),
+        );
+        assert!(watcher.is_err());
+        signals.finish_watcher_install(&shared, &root, watcher);
+        let guard = shared.read().unwrap();
+        let picker = guard.as_ref().unwrap();
+        assert!(picker.watcher_error().is_some());
+        assert!(!picker.is_watcher_ready());
     }
 }

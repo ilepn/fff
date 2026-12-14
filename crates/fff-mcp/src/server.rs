@@ -302,6 +302,12 @@ impl FffServer {
         }
     }
 
+    pub(crate) fn has_cursor(&self, id: &str) -> bool {
+        self.cursor_store
+            .lock()
+            .is_ok_and(|store| store.get_grep(id).is_some())
+    }
+
     fn lock_cursors(&self) -> Result<std::sync::MutexGuard<'_, CursorStore>, ErrorData> {
         self.cursor_store.lock().map_err(|e| {
             ErrorData::internal_error(format!("Failed to acquire cursor store lock: {e}"), None)
