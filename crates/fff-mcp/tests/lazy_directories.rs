@@ -21,6 +21,10 @@ impl Client {
     }
 
     fn start_with_warmup(path: Option<&Path>, warmup: bool) -> Self {
+        Self::start_protocol(path, warmup, false)
+    }
+
+    fn start_protocol(path: Option<&Path>, warmup: bool, modern: bool) -> Self {
         let logs = tempfile::tempdir().unwrap();
         let mut command = Command::new(BIN);
         if let Some(path) = path {
@@ -60,6 +64,17 @@ impl Client {
             next_id: 0,
             logs,
         };
+        if modern {
+            let reply = client.call("server/discover", json!({"_meta":meta("a")}));
+            assert!(
+                reply["result"]["supportedVersions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "2026-07-28")
+            );
+            return client;
+        }
         let initialized = client.call(
             "initialize",
             json!({
@@ -130,6 +145,60 @@ impl Client {
             .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
             .collect()
     }
+}
+
+fn meta(owner: &str) -> Value {
+    json!({"threadId":owner,"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientInfo":{"name":"sharing-test","version":"1"},
+    "io.modelcontextprotocol/clientCapabilities":{}})
+}
+
+#[test]
+fn shared_threads_isolate_pages_and_concurrent_searches() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    for i in 0..30 {
+        for (root, name) in [(&a, "red"), (&b, "blue")] {
+            std::fs::write(root.path().join(format!("{name}_{i}.txt")), "hello").unwrap();
+        }
+    }
+    let mut c = Client::start_protocol(None, false, true);
+    let page = |owner: &str, root: &Path| json!({"_meta":meta(owner),"name":"find_files","arguments":{"path":root,"query":"*.txt","maxResults":5}});
+    let first = text(&c.call("tools/call", page("a", a.path())));
+    let cursor = first
+        .lines()
+        .find_map(|s| s.strip_prefix("cursor: "))
+        .unwrap();
+    let mut anonymous = page("a", a.path());
+    anonymous["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("threadId");
+    assert_eq!(c.call("tools/call", anonymous)["error"]["code"], -32602);
+    let mut resume = page("b", a.path());
+    resume["arguments"]["cursor"] = json!(cursor);
+    assert_eq!(
+        c.call("tools/call", resume.clone())["error"]["code"],
+        -32602
+    );
+    assert!(text(&c.call("tools/call", page("b", b.path()))).contains("blue_"));
+    resume["_meta"] = meta("a");
+    let next = text(&c.call("tools/call", resume));
+    assert!(next.contains("red_"));
+    assert_ne!(first, next);
+    let mut pending = std::collections::HashMap::new();
+    for _ in 0..10 {
+        for (owner, root, name) in [("a", &a, "red_"), ("b", &b, "blue_")] {
+            pending.insert(c.request("tools/call", page(owner, root.path())), name);
+        }
+    }
+    while !pending.is_empty() {
+        let reply = c.response();
+        let expected = pending.remove(&reply["id"].as_u64().unwrap()).unwrap();
+        assert!(text(&reply).contains(expected));
+        assert!(!text(&reply).contains(if expected == "red_" { "blue_" } else { "red_" }));
+    }
+    c.close();
 }
 
 impl Drop for Client {

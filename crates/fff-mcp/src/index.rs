@@ -2,7 +2,7 @@ use crate::server::FffServer;
 use fff::file_picker::FilePicker;
 use fff::{FilePickerOptions, SharedFilePicker, SharedFrecency};
 use rmcp::ErrorData;
-use rmcp::model::{CallToolResult, Content};
+use rmcp::model::{CallToolResult, ContentBlock};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -56,9 +56,9 @@ impl SearchIndex {
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         if let Some(picker) = guard.as_ref() {
             if let Some(error) = picker.watcher_error() {
-                result.content.push(Content::text(format!("Warning: filesystem watcher failed: {error}. Results are a snapshot and may become stale.")));
+                result.content.push(ContentBlock::text(format!("Warning: filesystem watcher failed: {error}. Results are a snapshot and may become stale.")));
             } else if !picker.get_scan_progress().is_watcher_ready {
-                result.content.push(Content::text("Filesystem watcher is still starting; results are a snapshot until it is ready."));
+                result.content.push(ContentBlock::text("Filesystem watcher is still starting; results are a snapshot until it is ready."));
             }
         }
         Ok(())
@@ -72,7 +72,16 @@ fn unknown_cursor() -> ErrorData {
     )
 }
 
+struct ThreadView {
+    id: String,
+    index: Arc<SearchIndex>,
+    server: FffServer,
+}
+
+const MAX_THREAD_VIEWS: usize = 4;
+
 pub(crate) struct IndexManager {
+    views: Mutex<std::collections::VecDeque<ThreadView>>,
     active: Mutex<Option<Arc<SearchIndex>>>,
     default_path: Option<PathBuf>,
     options: FilePickerOptions,
@@ -87,6 +96,7 @@ impl IndexManager {
     ) -> Result<Self, ErrorData> {
         let manager = Self {
             active: Mutex::new(None),
+            views: Mutex::default(),
             default_path,
             options,
             frecency,
@@ -110,29 +120,7 @@ impl IndexManager {
         path: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<Arc<SearchIndex>, ErrorData> {
-        let path = match (self.default_path.as_ref(), path) {
-            (Some(default), _) => default.clone(),
-            (None, Some(path)) => {
-                let path = Path::new(path);
-                if !path.is_absolute() {
-                    return Err(ErrorData::invalid_params(
-                        "path must be an absolute directory",
-                        None,
-                    ));
-                }
-                canonical_directory(path)?
-            }
-            (None, None) => {
-                return Err(ErrorData::invalid_params(
-                    "Lazy mode requires an explicit absolute directory in path on every search",
-                    None,
-                ));
-            }
-        };
-        if self.is_lazy() {
-            validate_lazy_root(&path)?;
-        }
-
+        let path = self.resolve(path)?;
         let mut active = self.active.lock().map_err(|_| {
             ErrorData::internal_error("Failed to acquire index selection lock", None)
         })?;
@@ -154,6 +142,15 @@ impl IndexManager {
             return Err(unknown_cursor());
         }
 
+        let index = self.open_index(path)?;
+        let previous = active.replace(Arc::clone(&index));
+        drop(active);
+        // In-flight searches retain their own index until their request completes.
+        drop(previous);
+        Ok(index)
+    }
+
+    fn open_index(&self, path: PathBuf) -> Result<Arc<SearchIndex>, ErrorData> {
         let picker = SharedFilePicker::default();
         FilePicker::new_with_shared_state(
             picker.clone(),
@@ -188,14 +185,99 @@ impl IndexManager {
             picker,
             watch: self.options.watch,
         });
-        let previous = active.replace(Arc::clone(&index));
-        drop(active);
-        // In-flight searches retain their own index until their request completes.
-        drop(previous);
         Ok(index)
     }
 
+    fn resolve(&self, path: Option<&str>) -> Result<PathBuf, ErrorData> {
+        let path = match (self.default_path.as_ref(), path) {
+            (Some(default), _) => default.clone(),
+            (None, Some(path)) => {
+                let path = Path::new(path);
+                if !path.is_absolute() {
+                    return Err(ErrorData::invalid_params(
+                        "path must be an absolute directory",
+                        None,
+                    ));
+                }
+                canonical_directory(path)?
+            }
+            (None, None) => {
+                return Err(ErrorData::invalid_params(
+                    "Lazy mode requires an explicit absolute directory in path on every search",
+                    None,
+                ));
+            }
+        };
+        if self.is_lazy() {
+            validate_lazy_root(&path)?;
+        }
+
+        Ok(path)
+    }
+
+    pub fn for_thread(
+        &self,
+        id: String,
+        path: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<(Arc<SearchIndex>, FffServer), ErrorData> {
+        let root = self.resolve(path)?;
+        let mut opened = None;
+        loop {
+            let mut views = self
+                .views
+                .lock()
+                .map_err(|_| ErrorData::internal_error("Thread view lock failed", None))?;
+            let current = views.iter().position(|v| v.id == id);
+            let usable = |v: &ThreadView| {
+                v.index.path == root
+                    && v.index
+                        .picker
+                        .read()
+                        .is_ok_and(|guard| guard.as_ref().is_some_and(|p| p.scan_error().is_none()))
+            };
+            let matching = current.and_then(|i| views.get(i)).filter(|v| usable(v));
+            if let Some(key) = cursor
+                && !matching.is_some_and(|v| v.server.has_cursor(key))
+            {
+                return Err(unknown_cursor());
+            }
+            let index = if let Some(view) = matching.or_else(|| views.iter().find(|v| usable(v))) {
+                Arc::clone(&view.index)
+            } else if let Some(index) = opened.take() {
+                index
+            } else {
+                // A concurrent first search may have published this root while we opened it.
+                drop(views);
+                opened = Some(self.open_index(root.clone())?);
+                continue;
+            };
+            let server = matching
+                .filter(|v| Arc::ptr_eq(&v.index, &index))
+                .map(|v| v.server.clone())
+                .unwrap_or_else(|| FffServer::new(index.picker.clone()));
+            let previous = if let Some(slot) = current {
+                views.remove(slot)
+            } else if views.len() >= MAX_THREAD_VIEWS {
+                views.pop_front()
+            } else {
+                None
+            };
+            views.push_back(ThreadView {
+                id,
+                index: Arc::clone(&index),
+                server: server.clone(),
+            });
+            drop(views);
+            drop(previous);
+            return Ok((index, server));
+        }
+    }
+
     pub fn shutdown(&self) {
+        if let Ok(mut views) = self.views.lock() {
+            views.clear();
+        }
         if let Ok(mut active) = self.active.lock() {
             let previous = active.take();
             drop(active);
@@ -256,6 +338,27 @@ mod tests {
             SharedFrecency::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pooled_views_share_picker_and_bound_retention() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = manager();
+        let open = |id: &str| {
+            manager
+                .for_thread(id.to_owned(), root.path().to_str(), None)
+                .unwrap()
+                .0
+        };
+        let first = open("a");
+        assert!(Arc::ptr_eq(&first, &open("b")));
+        for i in 0..10 {
+            open(&i.to_string());
+        }
+        assert_eq!(manager.views.lock().unwrap().len(), MAX_THREAD_VIEWS);
+        assert!(manager.active.lock().unwrap().is_none());
+        manager.shutdown();
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 
     #[test]

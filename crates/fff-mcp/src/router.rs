@@ -12,19 +12,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const SCAN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SEARCH_TOOLS: [&str; 3] = ["find_files", "grep", "multi_grep"];
 const LAZY_PATH_DESCRIPTION: &str = "Absolute project directory to search. Required on every call. Selects exactly this directory as the index root.";
-const LAZY_INSTRUCTIONS: &str = "LAZY DIRECTORY MODE: Pass an explicit absolute project directory in path on EVERY search. No directory is indexed at startup. Home, its ancestors, and filesystem roots are rejected. Paths select exactly that directory, not its parent Git repository. One directory index is retained; changing directories invalidates previous cursors.";
+const LAZY_INSTRUCTIONS: &str = "LAZY DIRECTORY MODE: Pass an explicit absolute project directory in path on EVERY search. No directory is indexed at startup. Home, its ancestors, and filesystem roots are rejected. Paths select exactly that directory, not its parent Git repository. Changing directories invalidates your previous cursors. Shared workers keep four recent thread views. Repeat the search if your cursor expires.";
 
 /// Serves the search tools from the index of the directory each call selects.
 #[derive(Clone)]
 pub struct IndexRouter {
     indexes: Arc<IndexManager>,
     template: FffServer,
+    scoped: Arc<std::sync::OnceLock<bool>>,
 }
 
 impl IndexRouter {
     pub fn new(indexes: Arc<IndexManager>) -> Self {
         Self {
             indexes,
+            scoped: Arc::default(),
             template: FffServer::new(SharedFilePicker::default()),
         }
     }
@@ -55,7 +57,7 @@ impl IndexRouter {
 }
 
 impl ServerHandler for IndexRouter {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut info = self.template.get_info();
         if self.indexes.is_lazy() {
             info.instructions = info
@@ -83,7 +85,7 @@ impl ServerHandler for IndexRouter {
         &self,
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         if !SEARCH_TOOLS.contains(&request.name.as_ref()) {
             return self.template.call_tool(request, context).await;
         }
@@ -97,25 +99,51 @@ impl ServerHandler for IndexRouter {
             (None, None)
         };
         let indexes = Arc::clone(&self.indexes);
-        let index = tokio::task::spawn_blocking(move || {
-            let index = indexes.select_for_search(path.as_deref(), cursor.as_deref())?;
+        let owner = context
+            .meta
+            .get("threadId")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned)
+                    .ok_or_else(|| ErrorData::invalid_params("Invalid threadId", None))
+            })
+            .transpose()?;
+        if *self.scoped.get_or_init(|| owner.is_some()) != owner.is_some() {
+            return Err(ErrorData::invalid_params(
+                "Inconsistent threadId metadata",
+                None,
+            ));
+        }
+        let (index, server) = tokio::task::spawn_blocking(move || {
+            let (index, server) = if let Some(id) = owner {
+                indexes.for_thread(id, path.as_deref(), cursor.as_deref())?
+            } else {
+                let index = indexes.select_for_search(path.as_deref(), cursor.as_deref())?;
+                let server = index.server.clone();
+                (index, server)
+            };
             index.wait_for_scan(SCAN_READY_TIMEOUT)?;
-            Ok::<_, ErrorData>(index)
+            Ok::<_, ErrorData>((index, server))
         })
         .await
         .map_err(|error| {
             ErrorData::internal_error(format!("Search task failed: {error}"), None)
         })??;
 
-        let mut result = index.server.call_tool(request, context).await?;
+        let response = server.call_tool(request, context).await?;
+        let CallToolResponse::Complete(mut result) = response else {
+            return Ok(response);
+        };
         index.append_watcher_notice(&mut result)?;
         if lazy {
             result.content.insert(
                 0,
-                Content::text(format!("Directory: {}", index.path.display())),
+                ContentBlock::text(format!("Directory: {}", index.path.display())),
             );
         }
-        Ok(result)
+        Ok(CallToolResponse::Complete(result))
     }
 }
 

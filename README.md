@@ -34,9 +34,19 @@ fff is MIT and open source forever. Development is supported by:
 Pick what you are interested in:
 
 <details id="mcp-server">
+
 <summary>
 <h2>MCP server</h2>
 </summary>
+
+In the lazy-directory build, use `fff-mcp --lazy` and supply an absolute
+project directory on every search. The server supports modern discovery and
+legacy initialization. Clients pooling one worker across chats must supply a
+consistent, distinct `threadId` in call metadata. Clients without that metadata
+should use one process per chat. The worker shares directory indexes and keeps
+separate cursors for up to four recently used threads. Repeat a search after
+changing directories or losing a cursor. Thread identifiers select state and
+are not an access-control boundary.
 
 Works with Claude Code, Codex, OpenCode, Cursor, Cline, and any MCP-capable client. A resident Rust index supports file discovery and content search across tool calls.
 

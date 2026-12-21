@@ -1,6 +1,5 @@
 mod cursor;
 mod file_search;
-mod handshake;
 mod healthcheck;
 mod index;
 mod output;
@@ -17,7 +16,6 @@ use clap::Parser;
 use fff::frecency::FrecencyTracker;
 use fff::{FFFMode, SharedFrecency};
 use git2::Repository;
-use handshake::ProbeTolerantTransport;
 use index::{IndexManager, canonical_directory};
 use mimalloc::MiMalloc;
 use rmcp::ServiceExt;
@@ -334,8 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let stdio = AsyncRwTransport::new_server(tokio::io::stdin(), tokio::io::stdout());
-    let transport = ProbeTolerantTransport::new(stdio);
-    let service = match tokio::time::timeout(STARTUP_TIMEOUT, server.serve(transport)).await {
+    let service = match tokio::time::timeout(STARTUP_TIMEOUT, server.serve(stdio)).await {
         Ok(res) => res.map_err(|e| format!("Failed to start MCP server: {}", e))?,
         Err(_) => {
             return Err("MCP initialize handshake did not complete within 60s".into());

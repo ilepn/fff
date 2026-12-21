@@ -23,7 +23,7 @@ dirs = { workspace = true }
 fff = { package = "fff-search", path = "../fff-core", default-features = false , version = "0.12.1", features = ["libgit2", "definitions", "mimalloc-collect"] }
 fff-query-parser = { path = "../fff-query-parser", default-features = false , version = "0.12.1" }
 mimalloc = { workspace = true }
-rmcp = { version = "1.7.0", features = ["server", "transport-io"] }
+rmcp = { version = "3.16.0", features = ["server", "transport-io"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
